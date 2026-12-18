@@ -1,8 +1,10 @@
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
+import json
 import os
 from flask import Flask, jsonify, request
-from firebase_admin import credentials, firestore, initialize_app
+import firebase_admin
+from firebase_admin import credentials, firestore
 
 app = Flask(__name__)
 
@@ -11,9 +13,17 @@ ANCHOR_LAT = float(os.getenv("GPS_ANCHOR_LAT", "23.528251"))
 ANCHOR_LNG = float(os.getenv("GPS_ANCHOR_LNG", "74.422706"))
 IST = ZoneInfo("Asia/Kolkata")
 
-if not globals().get("_firebase_ready"):
-    initialize_app(credentials.ApplicationDefault())
-    globals()["_firebase_ready"] = True
+if not firebase_admin._apps:
+    raw_json = os.getenv("FIREBASE_SERVICE_ACCOUNT_JSON", "").strip()
+    if raw_json:
+        cred = credentials.Certificate(json.loads(raw_json))
+        firebase_admin.initialize_app(cred)
+    else:
+        secret_path = "/etc/secrets/firebase-service-account.json"
+        if os.path.exists(secret_path):
+            firebase_admin.initialize_app(credentials.Certificate(secret_path))
+        else:
+            firebase_admin.initialize_app(credentials.ApplicationDefault())
 
 db = firestore.client()
 DEVICE_DOC = db.collection("devices").document("smart_sarthi_esp32")
