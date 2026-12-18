@@ -175,3 +175,24 @@ def save_anchor():
         "anchor_lng": float(lng),
         "anchor_updated_ist": now_ist,
     }), 200
+@app.get("/dashboard")
+def dashboard():
+    return """
+    <!doctype html>
+    <html>
+    <head><meta charset="utf-8"><title>Smart Saarthi</title></head>
+    <body style="font-family:sans-serif;padding:24px">
+      <h2>Smart Saarthi Live Telemetry</h2>
+      <pre id="out">Loading...</pre>
+      <script>
+        async function loadData() {
+          const r = await fetch('/api/telemetry/latest', { cache: 'no-store' });
+          const d = await r.json();
+          document.getElementById('out').textContent = JSON.stringify(d, null, 2);
+        }
+        loadData();
+        setInterval(loadData, 3000);
+      </script>
+    </body>
+    </html>
+    """, 200
