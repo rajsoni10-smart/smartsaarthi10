@@ -15,15 +15,15 @@ IST = ZoneInfo("Asia/Kolkata")
 
 if not firebase_admin._apps:
     raw_json = os.getenv("FIREBASE_SERVICE_ACCOUNT_JSON", "").strip()
-    if raw_json:
-        cred = credentials.Certificate(json.loads(raw_json))
-        firebase_admin.initialize_app(cred)
-    else:
-        secret_path = "/etc/secrets/firebase-service-account.json"
-        if os.path.exists(secret_path):
-            firebase_admin.initialize_app(credentials.Certificate(secret_path))
-        else:
-            firebase_admin.initialize_app(credentials.ApplicationDefault())
+if raw_json:
+    if (raw_json.startswith("'") and raw_json.endswith("'")) or (
+        raw_json.startswith('"') and raw_json.endswith('"')
+    ):
+        raw_json = raw_json[1:-1]
+    cred_dict = json.loads(raw_json)
+    if isinstance(cred_dict.get("private_key"), str):
+        cred_dict["private_key"] = cred_dict["private_key"].replace("\\n", "\n")
+    firebase_admin.initialize_app(credentials.Certificate(cred_dict))
 
 db = firestore.client()
 DEVICE_DOC = db.collection("devices").document("smart_sarthi_esp32")
