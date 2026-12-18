@@ -175,6 +175,7 @@ def save_anchor():
         "anchor_lng": float(lng),
         "anchor_updated_ist": now_ist,
     }), 200
+    
 @app.get("/dashboard")
 def dashboard():
     return """
