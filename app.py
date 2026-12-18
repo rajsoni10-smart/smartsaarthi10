@@ -13,19 +13,29 @@ ANCHOR_LAT = float(os.getenv("GPS_ANCHOR_LAT", "23.528251"))
 ANCHOR_LNG = float(os.getenv("GPS_ANCHOR_LNG", "74.422706"))
 IST = ZoneInfo("Asia/Kolkata")
 
-if not firebase_admin._apps:
-    raw_json = os.getenv("FIREBASE_SERVICE_ACCOUNT_JSON", "").strip()
-if raw_json:
-    if (raw_json.startswith("'") and raw_json.endswith("'")) or (
-        raw_json.startswith('"') and raw_json.endswith('"')
-    ):
-        raw_json = raw_json[1:-1]
-    cred_dict = json.loads(raw_json)
-    if isinstance(cred_dict.get("private_key"), str):
-        cred_dict["private_key"] = cred_dict["private_key"].replace("\\n", "\n")
-    firebase_admin.initialize_app(credentials.Certificate(cred_dict))
 
-db = firestore.client()
+def init_firestore():
+    if not firebase_admin._apps:
+        raw_json = os.getenv("FIREBASE_SERVICE_ACCOUNT_JSON", "").strip()
+        if raw_json:
+            if (raw_json.startswith("'") and raw_json.endswith("'")) or (
+                raw_json.startswith('"') and raw_json.endswith('"')
+            ):
+                raw_json = raw_json[1:-1]
+            cred_dict = json.loads(raw_json)
+            if isinstance(cred_dict.get("private_key"), str):
+                cred_dict["private_key"] = cred_dict["private_key"].replace("\\n", "\n")
+            firebase_admin.initialize_app(credentials.Certificate(cred_dict))
+        else:
+            secret_path = "/etc/secrets/firebase-service-account.json"
+            if os.path.exists(secret_path):
+                firebase_admin.initialize_app(credentials.Certificate(secret_path))
+            else:
+                raise RuntimeError("FIREBASE_SERVICE_ACCOUNT_JSON is missing or empty")
+    return firestore.client()
+
+
+db = init_firestore()
 DEVICE_DOC = db.collection("devices").document("smart_sarthi_esp32")
 
 
@@ -35,6 +45,17 @@ def now_ist_str() -> str:
 
 def is_valid_coord(val) -> bool:
     return isinstance(val, (int, float)) and not isinstance(val, bool)
+
+
+@app.get("/")
+def health():
+    return jsonify({
+        "status": "ok",
+        "service": "smartsaarthi10",
+        "anchor_lat": ANCHOR_LAT,
+        "anchor_lng": ANCHOR_LNG,
+        "time_ist": now_ist_str(),
+    }), 200
 
 
 @app.post("/api/telemetry")
@@ -52,7 +73,6 @@ def telemetry():
     anchor_lat = float(prev.get("anchor_lat", ANCHOR_LAT))
     anchor_lng = float(prev.get("anchor_lng", ANCHOR_LNG))
 
-    # पहले से सेव लास्ट-नोन लोकेशन (नहीं है तो anchor)
     last_known_lat = prev.get("last_known_lat", anchor_lat)
     last_known_lng = prev.get("last_known_lng", anchor_lng)
     last_fix_ist = prev.get("last_fix_ist", "")
@@ -67,7 +87,6 @@ def telemetry():
             last_known_lng = float(raw_lng)
             last_fix_ist = now_ist
 
-    # One-shot buzzer trigger (यदि डैशबोर्ड/API से pending_beep सेट किया गया हो)
     buzzer_beep = bool(prev.get("pending_beep", False))
     beep_times = int(prev.get("pending_beep_times", 0) or 0)
     beep_duration_ms = int(prev.get("pending_beep_duration_ms", 150) or 150)
@@ -102,6 +121,7 @@ def telemetry():
         "updated_at_ist": now_ist,
         "pending_beep": False,
         "pending_beep_times": 0,
+        "pending_beep_duration_ms": 150,
     }
 
     DEVICE_DOC.set(doc_update, merge=True)
