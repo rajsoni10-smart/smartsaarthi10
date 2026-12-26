@@ -1,409 +1,495 @@
-import json
 import os
-from datetime import datetime, timedelta, timezone
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+import re
+import time
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
-import firebase_admin
-from firebase_admin import credentials, firestore
-from flask import Flask, jsonify, render_template_string, request
+from flask import Flask, request, jsonify, render_template_string
+from dotenv import load_dotenv
+import gspread
+from google.oauth2.service_account import Credentials
+from twilio.rest import Client
+
+load_dotenv()
 
 app = Flask(__name__)
 
+# ---------------- CONFIG ----------------
+SPREADSHEET_ID = os.getenv("SPREADSHEET_ID", "142VJwXQhFM_SYIHgP2b449jKNOtzOCuYmcq7tKP4fJA")
+ATTENDANCE_TAB = "Attendance"
+STUDENTS_TAB = "Students"
+COOLDOWN_SECONDS = int(os.getenv("COOLDOWN_SECONDS", "30"))
+IST = ZoneInfo("Asia/Kolkata")
+
+TWILIO_SID = os.getenv("TWILIO_SID", "AC4d8830807fac0bb2e82d60e9b72ba0a1").strip()
+TWILIO_TOKEN = os.getenv("TWILIO_TOKEN", "c1050e1682d961616d14b63bb8ed7e97").strip()
+TWILIO_FROM = os.getenv("TWILIO_FROM", "+16562511898").strip()
+
+# Google Sheets Auth (safe fallback)
+SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
+att_sheet = None
+stu_sheet = None
 try:
-    IST = ZoneInfo("Asia/Kolkata")
-except ZoneInfoNotFoundError:
-    IST = timezone(timedelta(hours=5, minutes=30))
+    creds = Credentials.from_service_account_file("credentials.json", scopes=SCOPES)
+    gc = gspread.authorize(creds)
+    sh = gc.open_by_key(SPREADSHEET_ID)
+    att_sheet = sh.worksheet(ATTENDANCE_TAB)
+    stu_sheet = sh.worksheet(STUDENTS_TAB)
+except Exception as e:
+    print("Sheets Init Warning:", e)
 
-DEFAULT_STUDENTS = {
-    "C3DBF705": {"name": "Aarav Sharma", "class": "5-A", "parent_phone": "+91-98XXX-XXXXX"},
-    "F9843207": {"name": "Ananya Verma", "class": "3-B", "parent_phone": "+91-97XXX-XXXXX"},
-}
+# Twilio Client
+twilio_client = Client(TWILIO_SID, TWILIO_TOKEN) if (TWILIO_SID and TWILIO_TOKEN) else None
+# Simple in-memory trackers
+last_scan_times = {}
+students_cache = {"rows": [], "ts": 0.0}
 
-
-def init_firestore():
-    raw_json = os.environ.get("FIREBASE_SERVICE_ACCOUNT_JSON", "").strip()
-    local_key = os.path.join(os.path.dirname(os.path.abspath(__file__)), "serviceAccountKey.json")
-
-    if not firebase_admin._apps:
-        if raw_json:
-            cred = credentials.Certificate(json.loads(raw_json))
-            firebase_admin.initialize_app(cred)
-        elif os.path.exists(local_key):
-            cred = credentials.Certificate(local_key)
-            firebase_admin.initialize_app(cred)
-        else:
-            raise RuntimeError("FIREBASE_SERVICE_ACCOUNT_JSON is missing or empty")
-
-    return firestore.client()
-
-
-db = init_firestore()
-TELEMETRY_DOC = db.collection("smart_sarthi").document("latest")
-STUDENTS_COL = db.collection("smart_sarthi_students")
-ALERTS_COL = db.collection("smart_sarthi_alerts")
-
-DEFAULT_STATE = {
-    "device": "Smart Sarthi ESP32",
-    "rfid_uid": "-",
-    "rfid_event": "IDLE",
-    "student_name": "Waiting for Scan",
-    "student_class": "-",
-    "ir_motion": False,
-    "gas_raw": 0,
-    "gas_alert": False,
+# ---------------- LIVE DASHBOARD STATE ----------------
+latest_state = {
+    "student": "Waiting...",
+    "uid": "--------",
+    "gate": "Main_Gate",
+    "time": "--:--:--",
+    "verdict": "GENUINE",   # "GENUINE" ya "PROXY"
+    "reason": "System ready — card scan ka intezaar",
+    "sms": "---",
+    "gas_ppm": 0,
+    "ir_detected": True,
     "temp_c": 0.0,
     "humidity": 0.0,
-    "gps_valid": False,
-    "gps_mode": "DEFAULT",
-    "lat": 26.9124,
-    "lng": 75.7873,
-    "active_lat": 26.9124,
-    "active_lng": 75.7873,
-    "anchor_lat": 26.9124,
-    "anchor_lng": 75.7873,
-    "last_known_lat": 26.9124,
-    "last_known_lng": 75.7873,
-    "last_fix_ist": "",
-    "speed_kmph": 0.0,
-    "satellites": 0,
-    "buzzer_active": False,
-    "pending_beep": False,
-    "pending_beep_times": 0,
-    "pending_beep_duration_ms": 150,
-    "device_time_ist": "",
-    "updated_at_ist": "",
-    "updated_at_utc": "",
+    "lat": 23.528251,         # Jaipur default (GPS aane par live update hoga)
+    "lng": 74.422706,
+    "speed_kmh": 0.0,
+    "history": []
 }
 
 
-def now_ist_str():
-    return datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST")
+def format_e164(raw_phone: str) -> str:
+    digits = re.sub(r"[^\d+]", "", str(raw_phone or "").strip())
+    if not digits:
+        return ""
+    if digits.startswith("+"):
+        return digits
+    if digits.startswith("00"):
+        return "+" + digits[2:]
+    if len(digits) == 10:
+        return "+91" + digits
+    if len(digits) == 12 and digits.startswith("91"):
+        return "+" + digits
+    return "+" + digits
 
 
-def now_utc_iso():
-    return datetime.now(timezone.utc).isoformat()
+def get_students_cached(ttl: int = 60):
+    now = time.time()
+    if (now - students_cache["ts"]) > ttl or not students_cache["rows"]:
+        students_cache["rows"] = stu_sheet.get_all_values()
+        students_cache["ts"] = now
+    return students_cache["rows"]
 
 
-def seed_default_students_if_empty():
-    docs = list(STUDENTS_COL.limit(1).stream())
-    if not docs:
-        for uid, info in DEFAULT_STUDENTS.items():
-            STUDENTS_COL.document(uid).set(info)
+def find_student(uid: str):
+    rows = get_students_cached()
+    # Expected columns: A=UID, B=Name, C=Class, D=Parent_phone
+    for row in rows[1:]:
+        if len(row) >= 1 and row[0].strip().upper() == uid:
+            return {
+                "uid": uid,
+                "name": row[1].strip() if len(row) > 1 else "Student",
+                "student_class": row[2].strip() if len(row) > 2 else "",
+                "phone": row[3].strip() if len(row) > 3 else "",
+            }
+    return None
 
 
-seed_default_students_if_empty()
+def send_sms(student: dict, gate: str, date_str: str, time_str: str) -> str:
+    if not twilio_client or not TWILIO_FROM:
+        return "SMS Config Missing"
 
+    to_phone = format_e164(student["phone"])
+    if not to_phone:
+        return "No Phone"
 
-def get_students_map():
-    result = {}
-    for doc in STUDENTS_COL.stream():
-        result[doc.id.upper()] = doc.to_dict() or {}
-    return result
-
-
-def add_alert(message: str):
-    now_t = datetime.now(IST).strftime("%H:%M:%S")
-    ALERTS_COL.add({
-        "time": now_t,
-        "message": message,
-        "created_at": datetime.now(timezone.utc),
-    })
-
-
-def get_recent_alerts(limit=8):
-    docs = (
-        ALERTS_COL.order_by("created_at", direction=firestore.Query.DESCENDING)
-        .limit(limit)
-        .stream()
+    body = (
+        f"Smart Sarthi system update: {student['name']} ({student['student_class']}) "
+        f"marked Present at {gate} on {date_str} at {time_str}."
     )
-    items = []
-    for d in docs:
-        data = d.to_dict() or {}
-        items.append({"time": data.get("time", ""), "message": data.get("message", "")})
-    return items
+    try:
+        msg = twilio_client.messages.create(
+            body=body,
+            from_=TWILIO_FROM,
+            to=to_phone
+        )
+        return f"SMS Sent ({msg.status})"
+    except Exception as e:
+        clean_err = re.sub(r"\x1b\[[0-9;]*m", "", str(e)).strip().splitlines()[0]
+        print("Twilio Error:", clean_err)
+        return f"SMS Failed ({clean_err[:50]})"
 
 
-DASHBOARD_HTML = """<!DOCTYPE html>
+def evaluate_proxy(ir_detected: bool, is_duplicate: bool, gas_ppm: float):
+    if is_duplicate:
+        return "PROXY", "Cooldown me duplicate / rapid card scan"
+    if not ir_detected:
+        return "PROXY", "IR sensor ne occupancy detect nahi ki"
+    if gas_ppm >= 400:
+        return "GENUINE", "Warning: High Gas level detected!"
+    return "GENUINE", "RFID + IR verified"
+
+
+# ---------------- DASHBOARD HTML ----------------
+DASHBOARD_HTML = """
+<!doctype html>
 <html lang="en">
 <head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Smart Sarthi — Live Cloud GUI</title>
-  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="" />
-  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Raksha Kavach / Smart Saarthi — Live Command GUI</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
   <style>
-    * { box-sizing: border-box; font-family: 'Segoe UI', system-ui, sans-serif; }
-    body { margin: 0; background: #070b14; color: #f8fafc; padding: 16px; }
-    .topbar {
-      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
-      background: #111827; border: 1px solid #334155; border-radius: 18px; padding: 14px 20px; margin-bottom: 16px; gap: 10px;
+    :root{
+      --bg:#090d16; --card:#111827; --card2:#172033; --text:#f8fafc; --muted:#94a3b8;
+      --ok:#10b981; --bad:#ef4444; --warn:#f59e0b; --cyan:#06b6d4; --violet:#8b5cf6;
     }
-    .topbar h1 { margin: 0; font-size: 1.3rem; color: #fbbf24; }
-    .topbar p { margin: 4px 0 0; font-size: 0.85rem; color: #cbd5e1; }
-    .badge { padding: 6px 12px; border-radius: 999px; font-size: 0.8rem; font-weight: 700; background: #1e293b; border: 1px solid #475569; }
-    .ok { color: #34d399; border-color: #10b981; }
-    .warn { color: #fbbf24; border-color: #f59e0b; }
-    .alert { color: #fca5a5; border-color: #ef4444; background: rgba(239,68,68,0.2); }
-    .grid { display: grid; grid-template-columns: 1.2fr 1fr; gap: 16px; }
-    @media (max-width: 960px) { .grid { grid-template-columns: 1fr; } }
-    .card { background: #0f172a; border: 1px solid #2563eb; border-radius: 22px; padding: 16px; }
-    .rfid-card { border-color: #8b5cf6; margin-bottom: 14px; }
-    #map { width: 100%; height: 340px; border-radius: 16px; background: #020617; margin-bottom: 12px; }
-    .sensors { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
-    @media (max-width: 640px) { .sensors { grid-template-columns: 1fr; } }
-    .mini { background: #111827; border: 1px solid #334155; border-radius: 16px; padding: 12px; }
-    .val { font-size: 1.3rem; font-weight: 800; margin-top: 4px; }
-    .row { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
-    input, button { padding: 8px 12px; border-radius: 10px; border: 1px solid #475569; background: #1e293b; color: #f8fafc; }
-    button { cursor: pointer; font-weight: 700; }
-    .btn-primary { background: #7c3aed; border-color: #a78bfa; }
-    ul { list-style: none; padding: 0; margin: 10px 0 0; max-height: 120px; overflow-y: auto; }
-    li { padding: 5px 0; border-bottom: 1px solid #1e293b; font-size: 0.84rem; }
-    a { color: #60a5fa; }
+    *{box-sizing:border-box;margin:0;padding:0;font-family:Inter,Segoe UI,system-ui,sans-serif}
+    body{background:radial-gradient(circle at 15% 10%,#1e1b4b 0%,var(--bg) 45%);color:var(--text);min-height:100vh;padding:18px}
+    .top{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;margin-bottom:16px}
+    .brand{display:flex;align-items:center;gap:12px}
+    .badge{background:linear-gradient(135deg,var(--cyan),var(--violet));padding:10px 14px;border-radius:14px;font-weight:800;letter-spacing:.5px}
+    .pill{background:rgba(16,185,129,.15);border:1px solid rgba(16,185,129,.4);color:#6ee7b7;padding:6px 12px;border-radius:999px;font-size:13px;font-weight:600}
+    .grid{display:grid;grid-template-columns:1.35fr 1fr;gap:16px}
+    @media(max-width:980px){.grid{grid-template-columns:1fr}}
+    .card{background:linear-gradient(180deg,var(--card2),var(--card));border:1px solid rgba(255,255,255,.08);border-radius:20px;padding:18px;box-shadow:0 18px 40px rgba(0,0,0,.35)}
+    .hero{display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap}
+    .uid-big{font-size:clamp(34px,5.5vw,64px);font-weight:900;letter-spacing:2px;line-height:1.05;background:linear-gradient(90deg,#fff,#67e8f9,#c4b5fd);-webkit-background-clip:text;-webkit-text-fill-color:transparent}
+    .meta{color:var(--muted);margin-top:8px;font-size:14px}
+    .verdict{min-width:210px;text-align:center;padding:16px 22px;border-radius:18px;font-weight:900;font-size:28px;display:flex;align-items:center;justify-content:center;gap:10px}
+    .verdict.genuine{background:rgba(16,185,129,.16);border:2px solid var(--ok);color:#34d399;box-shadow:0 0 28px rgba(16,185,129,.22)}
+    .verdict.proxy{background:rgba(239,68,68,.18);border:2px solid var(--bad);color:#f87171;box-shadow:0 0 32px rgba(239,68,68,.32)}
+    .sensors{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-top:16px}
+    @media(max-width:640px){.sensors{grid-template-columns:1fr}}
+    .sbox{border-radius:16px;padding:14px;border:1px solid rgba(255,255,255,.08)}
+    .sbox.gas{background:linear-gradient(135deg,rgba(245,158,11,.18),rgba(239,68,68,.08))}
+    .sbox.ir{background:linear-gradient(135deg,rgba(6,182,212,.18),rgba(59,130,246,.08))}
+    .sbox.dht{background:linear-gradient(135deg,rgba(139,92,246,.2),rgba(236,72,153,.08))}
+    .slabel{font-size:12px;text-transform:uppercase;letter-spacing:1px;color:var(--muted)}
+    .sval{font-size:28px;font-weight:800;margin-top:6px}
+    #map{height:380px;border-radius:16px;overflow:hidden;border:1px solid rgba(255,255,255,.1)}
+    .table-wrap{margin-top:16px;overflow:auto}
+    table{width:100%;border-collapse:collapse;font-size:14px}
+    th,td{padding:10px 12px;border-bottom:1px solid rgba(255,255,255,.07);text-align:left}
+    th{color:var(--muted);font-size:12px;text-transform:uppercase}
+    .tag-ok{color:#34d399;font-weight:800}
+    .tag-x{color:#f87171;font-weight:900}
+    .controls{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
+    button{background:#1e293b;color:#fff;border:1px solid rgba(255,255,255,.15);padding:8px 12px;border-radius:10px;cursor:pointer;font-weight:600}
+    button:hover{background:#334155}
   </style>
 </head>
 <body>
-  <div class="topbar">
-    <div>
-      <h1>SMART SARTHI — Live Cloud GUI</h1>
-      <p>Updated: <span id="upd">-</span> • GPS Mode: <span id="gps_mode">-</span></p>
+  <div class="top">
+    <div class="brand">
+      <div class="badge">SMART SAARTHI GUI</div>
+      <div>
+        <h2 style="font-size:20px">Raksha Kavach — Live Telemetry Command Center</h2>
+        <div style="color:var(--muted);font-size:13px" id="subinfo">Waiting for telemetry...</div>
+      </div>
     </div>
-    <div style="display:flex;gap:8px;flex-wrap:wrap;">
-      <span id="link_badge" class="badge warn">Checking...</span>
-      <span id="buzzer_badge" class="badge ok">Buzzer: OFF</span>
-    </div>
+    <div class="pill" id="netpill">● LIVE LAN</div>
   </div>
 
   <div class="grid">
     <div class="card">
-      <div id="map"></div>
-      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
+      <div class="hero">
         <div>
-          <strong id="coords">26.91240, 75.78730</strong> • Speed: <span id="speed">0.0</span> km/h • Sats: <span id="sats">0</span>
+          <div style="color:var(--muted);font-size:13px;text-transform:uppercase;letter-spacing:1px">Latest RFID Scan</div>
+          <div class="uid-big" id="uid">--------</div>
+          <div class="meta"><b id="student">---</b> • Gate: <span id="gate">---</span> • <span id="time">--:--:--</span> • SMS: <span id="sms">---</span></div>
+          <div class="meta" id="reason" style="color:#cbd5e1"></div>
         </div>
-        <a id="map_link" href="#" target="_blank">Open Google Maps</a>
-      </div>
-    </div>
-
-    <div>
-      <div class="card rfid-card">
-        <div style="color:#c4b5fd;font-weight:700;">RFID Student Tracker</div>
-        <div id="student_name" style="font-size:1.6rem;font-weight:800;margin-top:4px;">Waiting for Scan</div>
-        <div style="color:#cbd5e1;font-size:0.9rem;">UID: <strong id="rfid_uid">-</strong> • Class: <strong id="student_class">-</strong> • Event: <strong id="rfid_event">IDLE</strong></div>
-        <ul id="alerts"></ul>
-
-        <div class="row">
-          <input id="inp_uid" placeholder="UID (e.g. C3DBF705)" />
-          <input id="inp_name" placeholder="Student Name" />
-          <input id="inp_class" placeholder="Class (5-A)" style="width:90px;" />
-          <button class="btn-primary" onclick="saveStudent()">Save</button>
-        </div>
-        <div id="students_list" class="row"></div>
+        <div class="verdict genuine" id="verdict">✓ GENUINE</div>
       </div>
 
       <div class="sensors">
-        <div class="mini"><div style="color:#f9a8d4;font-size:0.8rem;">IR Motion</div><div id="ir_val" class="val">Clear</div></div>
-        <div class="mini"><div style="color:#5eead4;font-size:0.8rem;">Temp / Humidity</div><div id="env_val" class="val">0.0°C / 0%</div></div>
-        <div class="mini"><div style="color:#6ee7b7;font-size:0.8rem;">Gas ADC</div><div id="gas_val" class="val">0</div></div>
+        <div class="sbox gas">
+          <div class="slabel">MQ-6 Gas</div>
+          <div class="sval" id="gas">--- ppm</div>
+        </div>
+        <div class="sbox ir">
+          <div class="slabel">IR Occupancy</div>
+          <div class="sval" id="ir">---</div>
+        </div>
+        <div class="sbox dht">
+          <div class="slabel">DHT22 Temp / RH</div>
+          <div class="sval" id="dht">--°C / --%</div>
+        </div>
       </div>
 
-      <div class="row" style="margin-top:14px;">
-        <button onclick="sim({rfid_uid:'C3DBF705',rfid_event:'BUS_BOARDED'})">Test Boarded</button>
-        <button onclick="sim({rfid_uid:'C3DBF705',rfid_event:'BUS_DROPPED'})">Test Dropped</button>
-        <button onclick="sim({gas_raw:3200,gas_alert:true,buzzer_active:true})">Test Gas Alert</button>
-        <button onclick="sim({ir_motion:false,gas_raw:300,gas_alert:false,buzzer_active:false})">Reset</button>
+      <div class="controls">
+        <button onclick="simScan('GENUINE')">Simulate Genuine Scan</button>
+        <button onclick="simScan('PROXY')">Simulate Proxy (✕)</button>
       </div>
+
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Time</th><th>UID</th><th>Student</th><th>Status</th><th>SMS</th></tr></thead>
+          <tbody id="hist"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
+        <h3 style="font-size:16px">Live Bus GPS Map</h3>
+        <span style="color:var(--muted);font-size:13px" id="speed">0 km/h</span>
+      </div>
+      <div id="map"></div>
     </div>
   </div>
 
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
   <script>
-    const map = L.map('map').setView([26.9124, 75.7873], 15);
+    const map = L.map('map').setView([26.9124, 75.7873], 13);
     L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19 }).addTo(map);
-    const marker = L.marker([26.9124, 75.7873]).addTo(map);
+    const marker = L.marker([26.9124, 75.7873]).addTo(map).bindPopup('School Bus Live');
 
-    async function loadStudents() {
-      const r = await fetch('/api/students', { cache: 'no-store' });
-      const data = await r.json();
-      const box = document.getElementById('students_list');
-      box.innerHTML = Object.entries(data).map(([uid, info]) =>
-        `<span class="badge">${info.name} (${info.class}) • ${uid}</span>`
-      ).join('');
+    async function refresh() {
+      try {
+        const r = await fetch('/api/state');
+        const d = await r.json();
+        document.getElementById('uid').textContent = d.uid || '--------';
+        document.getElementById('student').textContent = d.student || 'Unknown';
+        document.getElementById('gate').textContent = d.gate || 'Gate';
+        document.getElementById('time').textContent = d.time || '--:--:--';
+        document.getElementById('sms').textContent = d.sms || '---';
+        document.getElementById('reason').textContent = 'Check: ' + (d.reason || '');
+        document.getElementById('gas').textContent = (d.gas_ppm ?? '--') + ' ppm';
+        document.getElementById('ir').textContent = d.ir_detected ? 'DETECTED' : 'NO PERSON';
+        document.getElementById('dht').textContent = `${d.temp_c ?? '--'}°C / ${d.humidity ?? '--'}%`;
+        document.getElementById('speed').textContent = (d.speed_kmh ?? 0) + ' km/h';
+        document.getElementById('subinfo').textContent = `Coords: ${Number(d.lat).toFixed(4)}, ${Number(d.lng).toFixed(4)}`;
+
+        const v = document.getElementById('verdict');
+        if (d.verdict === 'PROXY') {
+          v.className = 'verdict proxy';
+          v.textContent = '✕ PROXY';
+        } else {
+          v.className = 'verdict genuine';
+          v.textContent = '✓ GENUINE';
+        }
+
+        marker.setLatLng([d.lat, d.lng]);
+        map.panTo([d.lat, d.lng]);
+
+        const tbody = document.getElementById('hist');
+        tbody.innerHTML = (d.history || []).slice(0, 8).map(row => `
+          <tr>
+            <td>${row.time}</td>
+            <td><b>${row.uid}</b></td>
+            <td>${row.student}</td>
+            <td class="${row.verdict === 'PROXY' ? 'tag-x' : 'tag-ok'}">${row.verdict === 'PROXY' ? '✕ PROXY' : '✓ GENUINE'}</td>
+            <td>${row.sms}</td>
+          </tr>
+        `).join('');
+      } catch (e) {}
     }
 
-    async function saveStudent() {
-      const uid = document.getElementById('inp_uid').value.trim().toUpperCase();
-      const name = document.getElementById('inp_name').value.trim();
-      const studentClass = document.getElementById('inp_class').value.trim() || 'General';
-      if (!uid || !name) return alert('UID aur Name dono dalein');
-      await fetch('/api/students', {
+    async function simScan(mode) {
+      await fetch('/api/sim-scan', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ uid, name, class: studentClass })
-      });
-      document.getElementById('inp_uid').value = '';
-      document.getElementById('inp_name').value = '';
-      document.getElementById('inp_class').value = '';
-      loadStudents();
-    }
-
-    async function sim(payload) {
-      await fetch('/api/telemetry', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({ mode })
       });
       refresh();
     }
 
-    async function refresh() {
-      try {
-        const r = await fetch('/api/telemetry/latest', { cache: 'no-store' });
-        const d = await r.json();
-        document.getElementById('upd').textContent = d.updated_at_ist || '-';
-        document.getElementById('gps_mode').textContent = d.gps_mode || '-';
-        document.getElementById('link_badge').textContent = d.updated_at_ist ? 'LIVE' : 'WAITING';
-        document.getElementById('link_badge').className = d.updated_at_ist ? 'badge ok' : 'badge warn';
-
-        const bz = document.getElementById('buzzer_badge');
-        bz.textContent = d.buzzer_active ? 'Buzzer: ALARM' : 'Buzzer: OFF';
-        bz.className = d.buzzer_active ? 'badge alert' : 'badge ok';
-
-        document.getElementById('student_name').textContent = d.student_name || 'Waiting for Scan';
-        document.getElementById('student_class').textContent = d.student_class || '-';
-        document.getElementById('rfid_uid').textContent = d.rfid_uid || '-';
-        document.getElementById('rfid_event').textContent = d.rfid_event || 'IDLE';
-
-        document.getElementById('ir_val').textContent = d.ir_motion ? 'Motion!' : 'Clear';
-        document.getElementById('env_val').textContent = `${Number(d.temp_c || 0).toFixed(1)}°C / ${Number(d.humidity || 0).toFixed(0)}%`;
-        document.getElementById('gas_val').textContent = `${d.gas_raw ?? 0}${d.gas_alert ? ' ALERT' : ''}`;
-
-        const lat = Number(d.active_lat ?? d.lat ?? 26.9124);
-        const lng = Number(d.active_lng ?? d.lng ?? 75.7873);
-        document.getElementById('coords').textContent = `${lat.toFixed(5)}, ${lng.toFixed(5)}`;
-        document.getElementById('speed').textContent = Number(d.speed_kmph || 0).toFixed(1);
-        document.getElementById('sats').textContent = d.satellites ?? 0;
-        document.getElementById('map_link').href = `https://maps.google.com/?q=${lat},${lng}`;
-        marker.setLatLng([lat, lng]);
-        map.panTo([lat, lng]);
-
-        const alerts = d.alerts || [];
-        document.getElementById('alerts').innerHTML = alerts.map(a => `<li>[${a.time}] ${a.message}</li>`).join('');
-      } catch (e) {
-        console.error(e);
-      }
-    }
-
-    loadStudents();
     refresh();
-    setInterval(refresh, 3000);
+    setInterval(refresh, 2000);
   </script>
 </body>
 </html>
 """
 
 
-@app.get("/")
-def root():
-    return jsonify({"status": "ok", "service": "Smart Sarthi Cloud API"}), 200
-
-
-@app.get("/dashboard")
+# ---------------- ROUTES ----------------
+@app.route("/", methods=["GET"])
 def dashboard():
-    return render_template_string(DASHBOARD_HTML), 200
+    return render_template_string(DASHBOARD_HTML)
 
 
-@app.get("/api/telemetry/latest")
-def telemetry_latest():
-    snap = TELEMETRY_DOC.get()
-    data = dict(DEFAULT_STATE)
-    if snap.exists:
-        data.update(snap.to_dict() or {})
-    data["alerts"] = get_recent_alerts(8)
-    return jsonify(data), 200
+@app.route("/health", methods=["GET"])
+def health():
+    return jsonify({"status": "ok", "service": "Raksha Kavach Flask API"})
 
 
-@app.get("/api/students")
-def get_students():
-    return jsonify(get_students_map()), 200
+@app.route("/api/state", methods=["GET"])
+def api_state():
+    return jsonify(latest_state)
 
 
-@app.post("/api/students")
-def upsert_student():
-    body = request.get_json(force=True, silent=True) or {}
-    uid = str(body.get("uid", "")).strip().upper()
-    name = str(body.get("name", "")).strip()
-    student_class = str(body.get("class", "General")).strip() or "General"
-    if not uid or not name:
-        return jsonify({"error": "uid and name required"}), 400
-    payload = {"name": name, "class": student_class, "parent_phone": "Registered Parent"}
-    STUDENTS_COL.document(uid).set(payload)
-    return jsonify({"status": "saved", "uid": uid, "student": payload}), 200
+@app.route("/api/telemetry", methods=["POST"])
+def api_telemetry():
+    data = request.get_json(silent=True) or {}
+    for k in ["gas_ppm", "ir_detected", "temp_c", "humidity", "lat", "lng", "speed_kmh"]:
+        if k in data:
+            latest_state[k] = data[k]
+    return jsonify({"status": "ok"}), 200
 
 
-@app.post("/api/telemetry")
-def receive_telemetry():
-    data = request.get_json(force=True, silent=True) or {}
-    snap = TELEMETRY_DOC.get()
-    current = dict(DEFAULT_STATE)
-    if snap.exists:
-        current.update(snap.to_dict() or {})
+@app.route("/api/sim-scan", methods=["POST"])
+def api_sim_scan():
+    mode = (request.get_json(silent=True) or {}).get("mode", "GENUINE")
+    ir_ok = mode != "PROXY"
+    verdict = "PROXY" if mode == "PROXY" else "GENUINE"
+    reason = "Simulated proxy (card without IR match)" if mode == "PROXY" else "Simulated genuine RFID + IR match"
+    now_str = datetime.now(IST).strftime("%H:%M:%S")
+    entry = {
+        "time": now_str,
+        "uid": "C3DBF705",
+        "student": "Demo Student",
+        "verdict": verdict,
+        "sms": "SMS Sent" if verdict == "GENUINE" else "Blocked (Proxy)"
+    }
+    latest_state.update({
+        "uid": entry["uid"],
+        "student": entry["student"],
+        "time": now_str,
+        "verdict": verdict,
+        "reason": reason,
+        "sms": entry["sms"],
+        "ir_detected": ir_ok,
+    })
+    latest_state["history"].insert(0, entry)
+    return jsonify({"status": "ok", "verdict": verdict}), 200
 
-    for key in [
-        "device", "rfid_uid", "rfid_event", "ir_motion", "gas_raw", "gas_alert",
-        "temp_c", "humidity", "gps_valid", "speed_kmph", "satellites",
-        "buzzer_active", "device_time_ist",
-    ]:
-        if key in data:
-            current[key] = data[key]
 
-    lat = float(data.get("lat", current.get("lat", 26.9124)) or 0.0)
-    lng = float(data.get("lng", current.get("lng", 75.7873)) or 0.0)
-    gps_valid = bool(data.get("gps_valid", False))
+@app.route("/api/attendance", methods=["POST"])
+def mark_attendance():
+    data = request.get_json(silent=True) or {}
+    uid = str(data.get("uid", "")).strip().upper()
+    gate = str(data.get("gate", "Main_Gate")).strip()
 
-    if gps_valid and (lat != 0.0 or lng != 0.0):
-        current["lat"] = lat
-        current["lng"] = lng
-        current["active_lat"] = lat
-        current["active_lng"] = lng
-        current["last_known_lat"] = lat
-        current["last_known_lng"] = lng
-        current["gps_mode"] = "LIVE_FIX"
-        current["last_fix_ist"] = now_ist_str()
-    else:
-        current["active_lat"] = current.get("last_known_lat", 26.9124)
-        current["active_lng"] = current.get("last_known_lng", 75.7873)
-        current["lat"] = current["active_lat"]
-        current["lng"] = current["active_lng"]
-        current["gps_mode"] = "LAST_KNOWN"
+    if not uid:
+        return jsonify({"status": "error", "message": "Missing UID"}), 400
 
-    uid = str(current.get("rfid_uid", "-")).strip().upper()
-    event = str(current.get("rfid_event", "IDLE")).strip()
-    students = get_students_map()
+    # Optional telemetry sent along with RFID scan
+    gas_ppm = data.get("gas_ppm", latest_state["gas_ppm"])
+    ir_detected = bool(data.get("ir_detected", True))
+    temp_c = data.get("temp_c", latest_state["temp_c"])
+    humidity = data.get("humidity", latest_state["humidity"])
+    lat = data.get("lat", latest_state["lat"])
+    lng = data.get("lng", latest_state["lng"])
+    speed_kmh = data.get("speed_kmh", latest_state["speed_kmh"])
 
-    if uid and uid != "-" and event not in ("IDLE", "None", ""):
-        info = students.get(uid, {"name": f"Student ({uid})", "class": "Unregistered"})
-        current["student_name"] = info.get("name", f"Student ({uid})")
-        current["student_class"] = info.get("class", "Unregistered")
-        msg = f"{event}: {current['student_name']} ({current['student_class']})"
-        recent = get_recent_alerts(1)
-        if not recent or recent[0]["message"] != msg:
-            add_alert(msg)
+    now = datetime.now(IST)
+    date_str = now.strftime("%d-%m-%Y")
+    time_str = now.strftime("%H:%M:%S")
 
-    current["updated_at_ist"] = now_ist_str()
-    current["updated_at_utc"] = now_utc_iso()
+    # Cooldown / duplicate check
+    now_ts = time.time()
+    prev_ts = last_scan_times.get(uid, 0)
+    is_duplicate = (now_ts - prev_ts) < COOLDOWN_SECONDS
+    if is_duplicate:
+        latest_state.update({
+            "uid": uid,
+            "gate": gate,
+            "time": time_str,
+            "verdict": "PROXY",
+            "reason": "Duplicate scan within cooldown window",
+            "sms": "Skipped (Cooldown)",
+            "gas_ppm": gas_ppm,
+            "ir_detected": ir_detected,
+            "temp_c": temp_c,
+            "humidity": humidity,
+            "lat": lat,
+            "lng": lng,
+            "speed_kmh": speed_kmh,
+        })
+        latest_state["history"].insert(0, {
+            "time": time_str,
+            "uid": uid,
+            "student": latest_state["student"],
+            "verdict": "PROXY",
+            "sms": "Skipped (Cooldown)"
+        })
+        return jsonify({"status": "cooldown", "uid": uid, "gate": gate, "verdict": "PROXY"}), 200
+    last_scan_times[uid] = now_ts
 
-    TELEMETRY_DOC.set(current)
+    verdict, reason = evaluate_proxy(ir_detected, False, float(gas_ppm or 0))
+
+    student = find_student(uid)
+    if not student:
+        att_sheet.append_row([date_str, time_str, "Unknown", "", uid, f"Unregistered ({gate})", "SMS Skipped"])
+        latest_state.update({
+            "uid": uid,
+            "student": "Unknown Card",
+            "gate": gate,
+            "time": time_str,
+            "verdict": "PROXY",
+            "reason": "Unregistered RFID card",
+            "sms": "SMS Skipped",
+            "gas_ppm": gas_ppm,
+            "ir_detected": ir_detected,
+            "temp_c": temp_c,
+            "humidity": humidity,
+            "lat": lat,
+            "lng": lng,
+            "speed_kmh": speed_kmh,
+        })
+        latest_state["history"].insert(0, {
+            "time": time_str,
+            "uid": uid,
+            "student": "Unknown Card",
+            "verdict": "PROXY",
+            "sms": "SMS Skipped"
+        })
+        return jsonify({"status": "unknown", "uid": uid, "gate": gate, "verdict": "PROXY"}), 200
+
+    sms_status = send_sms(student, gate, date_str, time_str)
+
+    # Columns: A=Date, B=Time, C=Name, D=Class, E=UID, F=Status, G=SMS Status
+    att_sheet.append_row([
+        date_str,
+        time_str,
+        student["name"],
+        student["student_class"],
+        uid,
+        f"Present ({gate}) [{verdict}]",
+        sms_status
+    ])
+
+    latest_state.update({
+        "uid": uid,
+        "student": student["name"],
+        "gate": gate,
+        "time": time_str,
+        "verdict": verdict,
+        "reason": reason,
+        "sms": sms_status,
+        "gas_ppm": gas_ppm,
+        "ir_detected": ir_detected,
+        "temp_c": temp_c,
+        "humidity": humidity,
+        "lat": lat,
+        "lng": lng,
+        "speed_kmh": speed_kmh,
+    })
+    latest_state["history"].insert(0, {
+        "time": time_str,
+        "uid": uid,
+        "student": student["name"],
+        "verdict": verdict,
+        "sms": sms_status
+    })
 
     return jsonify({
         "status": "ok",
-        "gps_mode": current["gps_mode"],
-        "buzzer_beep": bool(current.get("buzzer_active", False)),
-        "beep_times": 2 if current.get("buzzer_active", False) else 0,
-        "beep_duration_ms": 150,
-        "updated_at_ist": current["updated_at_ist"],
+        "uid": uid,
+        "student": student["name"],
+        "gate": gate,
+        "verdict": verdict,
+        "sms": sms_status
     }), 200
 
 
 if __name__ == "__main__":
-    port = int(os.environ.get("PORT", 5000))
-    app.run(host="0.0.0.0", port=port, debug=False)
+    app.run(host="0.0.0.0", port=5000, debug=False)
